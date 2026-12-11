@@ -33,15 +33,8 @@ impl<'a, 'b: 'a> RasterPipelineBlitter<'a, 'b> {
         mask: Option<SubMaskRef<'a>>,
         pixmap: &'a mut SubPixmapMut<'b>,
     ) -> Option<Self> {
-        // Make sure that `mask` has the same size as `pixmap`.
-        if let Some(mask) = mask {
-            if mask.size.width() != pixmap.size.width()
-                || mask.size.height() != pixmap.size.height()
-            {
-                log::warn!("Pixmap and Mask are expected to have the same size");
-                return None;
-            }
-        }
+        // `mask` may be smaller than `pixmap`: callers trim every span to the part of the
+        // pixmap it covers (`mask_clip::with_mask_clip`), so only pixels inside it are read.
 
         // Fast-reject.
         // This is basically SkInterpretXfermode().

@@ -8,8 +8,9 @@ use crate::*;
 
 use tiny_skia_path::{PathStroker, Scalar, SCALAR_MAX};
 
-use crate::geom::ScreenIntRect;
+use crate::draw_tiler::DrawTiler;
 use crate::mask::SubMaskRef;
+use crate::mask_clip::resolve_mask;
 use crate::pipeline::{RasterPipelineBlitter, RasterPipelineBuilder};
 use crate::pixmap::SubPixmapMut;
 use crate::scan;
@@ -195,7 +196,10 @@ impl PixmapMut<'_> {
 
             let clip = self.size().to_screen_int_rect(0, 0);
 
-            let mask = mask.map(|mask| mask.as_submask());
+            let mask = match resolve_mask(mask, self.size().to_int_rect(0, 0)) {
+                Some(v) => v,
+                None => return, // the mask covers none of the pixmap
+            };
             let mut subpix = self.as_subpixmap();
             let mut blitter = match RasterPipelineBlitter::new(paint, mask, &mut subpix) {
                 Some(v) => v,
@@ -260,20 +264,26 @@ impl PixmapMut<'_> {
                         None => continue, // technically unreachable
                     };
 
-                    let submask = mask.and_then(|mask| mask.submask(tile.to_int_rect()));
-                    let mut blitter = match RasterPipelineBlitter::new(&paint, submask, &mut subpix)
-                    {
-                        Some(v) => v,
-                        None => continue, // nothing to do, all good
-                    };
-
-                    // We're ignoring "errors" here, because `fill_path` will return `None`
-                    // when rendering a tile that doesn't have a path on it.
-                    // Which is not an error in this case.
-                    if paint.anti_alias {
-                        scan::path_aa::fill_path(&path, fill_rule, &clip_rect, &mut blitter);
-                    } else {
-                        scan::path::fill_path(&path, fill_rule, &clip_rect, &mut blitter);
+                    // `None`: the mask covers none of this tile, so nothing is drawn here.
+                    // The path is still moved back below, as for every tile.
+                    if let Some(submask) = resolve_mask(mask, tile.to_int_rect()) {
+                        if let Some(mut blitter) =
+                            RasterPipelineBlitter::new(&paint, submask, &mut subpix)
+                        {
+                            // We're ignoring "errors" here, because `fill_path` will return
+                            // `None` when rendering a tile that doesn't have a path on it.
+                            // Which is not an error in this case.
+                            if paint.anti_alias {
+                                scan::path_aa::fill_path(
+                                    &path,
+                                    fill_rule,
+                                    &clip_rect,
+                                    &mut blitter,
+                                );
+                            } else {
+                                scan::path::fill_path(&path, fill_rule, &clip_rect, &mut blitter);
+                            }
+                        }
                     }
 
                     let ts = Transform::from_translate(tile.x() as f32, tile.y() as f32);
@@ -285,7 +295,10 @@ impl PixmapMut<'_> {
                 }
             } else {
                 let clip_rect = self.size().to_screen_int_rect(0, 0);
-                let submask = mask.map(|mask| mask.as_submask());
+                let submask = match resolve_mask(mask, self.size().to_int_rect(0, 0)) {
+                    Some(v) => v,
+                    None => return, // the mask covers none of the pixmap
+                };
                 let mut subpix = self.as_subpixmap();
                 let mut blitter = match RasterPipelineBlitter::new(paint, submask, &mut subpix) {
                     Some(v) => v,
@@ -399,12 +412,13 @@ impl PixmapMut<'_> {
                         Some(v) => v,
                         None => continue, // technically unreachable
                     };
-                    let submask = mask.and_then(|mask| mask.submask(tile.to_int_rect()));
-
-                    // We're ignoring "errors" here, because `stroke_hairline` will return `None`
-                    // when rendering a tile that doesn't have a path on it.
-                    // Which is not an error in this case.
-                    Self::stroke_hairline(&path, &paint, stroke.line_cap, submask, &mut subpix);
+                    // `None`: the mask covers none of this tile, so nothing is drawn here.
+                    if let Some(submask) = resolve_mask(mask, tile.to_int_rect()) {
+                        // We're ignoring "errors" here, because `stroke_hairline` will return
+                        // `None` when rendering a tile that doesn't have a path on it.
+                        // Which is not an error in this case.
+                        Self::stroke_hairline(&path, &paint, stroke.line_cap, submask, &mut subpix);
+                    }
 
                     let ts = Transform::from_translate(tile.x() as f32, tile.y() as f32);
                     path = match path.transform(ts) {
@@ -414,8 +428,11 @@ impl PixmapMut<'_> {
                     paint.shader.transform(ts);
                 }
             } else {
+                let submask = match resolve_mask(mask, self.size().to_int_rect(0, 0)) {
+                    Some(v) => v,
+                    None => return, // the mask covers none of the pixmap
+                };
                 let subpix = &mut self.as_subpixmap();
-                let submask = mask.map(|mask| mask.as_submask());
                 if !transform.is_identity() {
                     paint.shader.transform(transform);
 
@@ -514,12 +531,17 @@ impl PixmapMut<'_> {
     /// This method is similar to filling the whole pixmap with an another,
     /// mask-like pixmap using the `DestinationOut` blend mode.
     ///
-    /// `Mask` must have the same size as `Pixmap`. No transform or offset are allowed.
+    /// The mask may have any size and origin. Its coverage outside its own rectangle is 0,
+    /// so pixels there become transparent. No transform is allowed.
     pub fn apply_mask(&mut self, mask: &Mask) {
-        if self.size() != mask.size() {
-            log::warn!("Pixmap and Mask are expected to have the same size");
-            return;
-        }
+        let submask = match mask.submask_for(self.size().to_int_rect(0, 0)) {
+            Some(v) => v,
+            None => {
+                // Coverage 0 everywhere.
+                self.data_mut().fill(0);
+                return;
+            }
+        };
 
         // Just a dummy.
         let pixmap_src = PixmapRef::from_bytes(&[0, 0, 0, 0], 1, 1).unwrap();
@@ -530,14 +552,29 @@ impl PixmapMut<'_> {
         p.push(pipeline::Stage::DestinationIn);
         p.push(pipeline::Stage::Store);
         let mut p = p.compile();
-        let rect = self.size().to_screen_int_rect(0, 0);
+        let rect = submask.visible;
         p.run(
             &rect,
             pipeline::AAMaskCtx::default(),
-            mask.as_submask().mask_ctx(),
+            submask.mask_ctx(),
             pixmap_src,
             &mut self.as_subpixmap(),
         );
+
+        // Outside the mask's rectangle the coverage is 0: DestinationIn makes it transparent.
+        if !submask.covers_target {
+            let width = self.width() as usize;
+            let data = self.pixels_mut();
+            for (y, row) in data.chunks_exact_mut(width).enumerate() {
+                let y = y as u32;
+                if y < rect.top() || y >= rect.bottom() {
+                    row.fill(PremultipliedColorU8::TRANSPARENT);
+                } else {
+                    row[..rect.left() as usize].fill(PremultipliedColorU8::TRANSPARENT);
+                    row[rect.right() as usize..].fill(PremultipliedColorU8::TRANSPARENT);
+                }
+            }
+        }
     }
 }
 
@@ -599,137 +636,4 @@ pub(crate) fn is_too_big_for_math(path: &Path) -> bool {
 
     // use ! expression so we return true if bounds contains NaN
     !(b.left() >= -MAX && b.top() >= -MAX && b.right() <= MAX && b.bottom() <= MAX)
-}
-
-/// Splits the target pixmap into a list of tiles.
-///
-/// Skia/tiny-skia uses a lot of fixed-point math during path rendering.
-/// Probably more for precision than performance.
-/// And our fixed-point types are limited by 8192 and 32768.
-/// Which means that we cannot render a path larger than 8192 onto a pixmap.
-/// When pixmap is smaller than 8192, the path will be automatically clipped anyway,
-/// but for large pixmaps we have to render in tiles.
-pub(crate) struct DrawTiler {
-    image_width: u32,
-    image_height: u32,
-    x_offset: u32,
-    y_offset: u32,
-    finished: bool,
-}
-
-impl DrawTiler {
-    // 8K is 1 too big, since 8K << supersample == 32768 which is too big for Fixed.
-    const MAX_DIMENSIONS: u32 = 8192 - 1;
-
-    fn required(image_width: u32, image_height: u32) -> bool {
-        image_width > Self::MAX_DIMENSIONS || image_height > Self::MAX_DIMENSIONS
-    }
-
-    pub(crate) fn new(image_width: u32, image_height: u32) -> Option<Self> {
-        if Self::required(image_width, image_height) {
-            Some(DrawTiler {
-                image_width,
-                image_height,
-                x_offset: 0,
-                y_offset: 0,
-                finished: false,
-            })
-        } else {
-            None
-        }
-    }
-}
-
-impl Iterator for DrawTiler {
-    type Item = ScreenIntRect;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.finished {
-            return None;
-        }
-
-        // TODO: iterate only over tiles that actually affected by the shape
-
-        if self.x_offset < self.image_width && self.y_offset < self.image_height {
-            let h = if self.y_offset < self.image_height {
-                (self.image_height - self.y_offset).min(Self::MAX_DIMENSIONS)
-            } else {
-                self.image_height
-            };
-
-            let r = ScreenIntRect::from_xywh(
-                self.x_offset,
-                self.y_offset,
-                (self.image_width - self.x_offset).min(Self::MAX_DIMENSIONS),
-                h,
-            );
-
-            self.x_offset += Self::MAX_DIMENSIONS;
-            if self.x_offset >= self.image_width {
-                self.x_offset = 0;
-                self.y_offset += Self::MAX_DIMENSIONS;
-            }
-
-            return r;
-        }
-
-        None
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    const MAX_DIM: u32 = DrawTiler::MAX_DIMENSIONS;
-
-    #[test]
-    fn skip() {
-        assert!(DrawTiler::new(100, 500).is_none());
-    }
-
-    #[test]
-    fn horizontal() {
-        let mut iter = DrawTiler::new(10000, 500).unwrap();
-        assert_eq!(iter.next(), ScreenIntRect::from_xywh(0, 0, MAX_DIM, 500));
-        assert_eq!(
-            iter.next(),
-            ScreenIntRect::from_xywh(MAX_DIM, 0, 10000 - MAX_DIM, 500)
-        );
-        assert_eq!(iter.next(), None);
-    }
-
-    #[test]
-    fn vertical() {
-        let mut iter = DrawTiler::new(500, 10000).unwrap();
-        assert_eq!(iter.next(), ScreenIntRect::from_xywh(0, 0, 500, MAX_DIM));
-        assert_eq!(
-            iter.next(),
-            ScreenIntRect::from_xywh(0, MAX_DIM, 500, 10000 - MAX_DIM)
-        );
-        assert_eq!(iter.next(), None);
-    }
-
-    #[test]
-    fn rect() {
-        let mut iter = DrawTiler::new(10000, 10000).unwrap();
-        // Row 1
-        assert_eq!(
-            iter.next(),
-            ScreenIntRect::from_xywh(0, 0, MAX_DIM, MAX_DIM)
-        );
-        assert_eq!(
-            iter.next(),
-            ScreenIntRect::from_xywh(MAX_DIM, 0, 10000 - MAX_DIM, MAX_DIM)
-        );
-        // Row 2
-        assert_eq!(
-            iter.next(),
-            ScreenIntRect::from_xywh(0, MAX_DIM, MAX_DIM, 10000 - MAX_DIM)
-        );
-        assert_eq!(
-            iter.next(),
-            ScreenIntRect::from_xywh(MAX_DIM, MAX_DIM, 10000 - MAX_DIM, 10000 - MAX_DIM)
-        );
-        assert_eq!(iter.next(), None);
-    }
 }

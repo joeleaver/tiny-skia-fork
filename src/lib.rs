@@ -45,6 +45,7 @@ mod fixed_point;
 mod geom;
 mod line_clipper;
 mod mask;
+mod mask_clip;
 mod math;
 mod path64;
 mod path_geometry;
@@ -54,6 +55,7 @@ mod scan;
 mod shaders;
 mod wide;
 
+mod draw_tiler;
 mod painter; // Keep it under `pixmap` for a better order in the docs.
 
 pub use blend_mode::BlendMode;

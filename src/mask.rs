@@ -11,8 +11,12 @@ use alloc::vec::Vec;
 
 use tiny_skia_path::{IntRect, IntSize, Path, Scalar, Transform};
 
-use crate::geom::IntSizeExt;
-use crate::painter::DrawTiler;
+use core::convert::TryFrom;
+
+use crate::blitter::Blitter;
+use crate::draw_tiler::DrawTiler;
+use crate::geom::{IntSizeExt, ScreenIntRect};
+use crate::mask_clip::MaskClipBlitter;
 use crate::pipeline::RasterPipelineBlitter;
 use crate::pixmap::SubPixmapMut;
 use crate::scan;
@@ -37,20 +41,115 @@ pub enum MaskType {
 ///
 /// Unlike Skia, we're using just a simple 8bit alpha mask.
 /// It's way slower, but easier to implement.
+///
+/// # Size and origin
+///
+/// A mask does not have to be the size of the pixmap it clips. It has an
+/// [origin](Mask::origin): the pixmap coordinate of its pixel (0, 0). Its coverage outside
+/// its own rectangle counts as 0, so nothing is drawn there. Drawing through a mask of any
+/// size and origin gives exactly the same bytes as drawing through a mask of the pixmap's
+/// size holding the same coverage at the same place and 0 elsewhere, while the mask's
+/// memory and the per-pixel mask work cover only its own rectangle.
+///
+/// [`Mask::new`], [`Mask::from_pixmap`] and [`Mask::from_vec`] make masks at origin (0, 0).
 #[derive(Clone, PartialEq)]
 pub struct Mask {
     data: Vec<u8>,
     size: IntSize,
+    origin_x: i32,
+    origin_y: i32,
+    pixmap_size: Option<IntSize>,
 }
 
 impl Mask {
     /// Creates a new mask, allocating a buffer of the given size.
+    ///
+    /// Its origin is (0, 0).
     pub fn new(width: u32, height: u32) -> Option<Self> {
+        Self::new_at(0, 0, width, height)
+    }
+
+    /// Creates a new mask of the given size whose pixel (0, 0) covers pixmap pixel (x, y).
+    ///
+    /// The mask may lie partly or wholly outside the pixmap.
+    /// To rasterize paths into it exactly as into a mask of the whole pixmap,
+    /// also call [`Mask::set_pixmap_size`].
+    pub fn new_at(x: i32, y: i32, width: u32, height: u32) -> Option<Self> {
         let size = IntSize::from_wh(width, height)?;
         Some(Mask {
             data: vec![0; width as usize * height as usize],
             size,
+            origin_x: x,
+            origin_y: y,
+            pixmap_size: None,
         })
+    }
+
+    /// Returns the pixmap coordinate of the mask's pixel (0, 0).
+    #[inline]
+    pub fn origin(&self) -> (i32, i32) {
+        (self.origin_x, self.origin_y)
+    }
+
+    /// Moves the mask: its pixel (0, 0) will cover pixmap pixel (x, y).
+    ///
+    /// The mask's content is unchanged.
+    #[inline]
+    pub fn set_origin(&mut self, x: i32, y: i32) {
+        self.origin_x = x;
+        self.origin_y = y;
+    }
+
+    /// Sets the size of the pixmap the mask will clip, or `None` to forget it.
+    ///
+    /// [`Mask::fill_path`] and [`Mask::intersect_path`] rasterize against this size, the
+    /// way drawing onto that pixmap does. That makes their result in the mask's rectangle
+    /// bit-identical to the same region of a mask of the whole pixmap: where a path crosses
+    /// the pixmap's edge, the rasterizer chops it there, and chopping changes
+    /// anti-aliasing, so the size must be the real one.
+    ///
+    /// Without it, the size used is the mask's own bottom-right corner,
+    /// `(origin.x + width, origin.y + height)`, which is the mask's own size at origin (0, 0).
+    pub fn set_pixmap_size(&mut self, size: Option<IntSize>) {
+        self.pixmap_size = size;
+    }
+
+    /// Returns the size set by [`Mask::set_pixmap_size`].
+    pub fn pixmap_size(&self) -> Option<IntSize> {
+        self.pixmap_size
+    }
+
+    /// The mask's rectangle in pixmap coordinates, as `(left, top, right, bottom)`.
+    fn bounds_i64(&self) -> (i64, i64, i64, i64) {
+        let l = i64::from(self.origin_x);
+        let t = i64::from(self.origin_y);
+        (
+            l,
+            t,
+            l + i64::from(self.size.width()),
+            t + i64::from(self.size.height()),
+        )
+    }
+
+    /// The part of `target` (pixmap coordinates) the mask covers, in `target`'s own
+    /// coordinates, or `None` when it covers none of it.
+    fn visible_in(&self, target: IntRect) -> Option<ScreenIntRect> {
+        let (ml, mt, mr, mb) = self.bounds_i64();
+        let tx = i64::from(target.x());
+        let ty = i64::from(target.y());
+        let l = ml.max(tx);
+        let t = mt.max(ty);
+        let r = mr.min(tx + i64::from(target.width()));
+        let b = mb.min(ty + i64::from(target.height()));
+        if l >= r || t >= b {
+            return None;
+        }
+        ScreenIntRect::from_xywh(
+            u32::try_from(l - tx).ok()?,
+            u32::try_from(t - ty).ok()?,
+            u32::try_from(r - l).ok()?,
+            u32::try_from(b - t).ok()?,
+        )
     }
 
     /// Creates a new mask from a `PixmapRef`.
@@ -59,6 +158,9 @@ impl Mask {
         let mut mask = Mask {
             data: vec![0; data_len],
             size: pixmap.size(),
+            origin_x: 0,
+            origin_y: 0,
+            pixmap_size: None,
         };
 
         // TODO: optimize
@@ -94,14 +196,20 @@ impl Mask {
 
     /// Creates a new mask by taking ownership over a mask buffer.
     ///
-    /// The size needs to match the data provided.
+    /// The size needs to match the data provided. The origin is (0, 0).
     pub fn from_vec(data: Vec<u8>, size: IntSize) -> Option<Self> {
         let data_len = size.width() as usize * size.height() as usize;
         if data.len() != data_len {
             return None;
         }
 
-        Some(Mask { data, size })
+        Some(Mask {
+            data,
+            size,
+            origin_x: 0,
+            origin_y: 0,
+            pixmap_size: None,
+        })
     }
 
     /// Returns mask's width.
@@ -137,32 +245,25 @@ impl Mask {
         self.data
     }
 
-    pub(crate) fn as_submask(&self) -> SubMaskRef<'_> {
-        SubMaskRef {
-            size: self.size,
-            real_width: self.size.width(),
-            data: &self.data,
-        }
-    }
-
-    pub(crate) fn submask(&self, rect: IntRect) -> Option<SubMaskRef<'_>> {
-        let rect = self.size.to_int_rect(0, 0).intersect(&rect)?;
-        let row_bytes = self.width() as usize;
-        let offset = rect.top() as usize * row_bytes + rect.left() as usize;
-
+    /// The mask as seen from `target`, a rectangle of the pixmap in pixmap coordinates
+    /// (the whole pixmap, or one tile of it): `None` when the mask covers none of it,
+    /// so nothing may be drawn there.
+    pub(crate) fn submask_for(&self, target: IntRect) -> Option<SubMaskRef<'_>> {
+        let visible = self.visible_in(target)?;
+        let ox = i64::from(self.origin_x) - i64::from(target.x());
+        let oy = i64::from(self.origin_y) - i64::from(target.y());
+        let covers_target = visible.x() == 0
+            && visible.y() == 0
+            && visible.width() == target.width()
+            && visible.height() == target.height();
         Some(SubMaskRef {
-            size: rect.size(),
+            data: &self.data,
             real_width: self.size.width(),
-            data: &self.data[offset..],
+            // Wrapping: only offsets inside the mask are ever formed from it.
+            shift: (oy * i64::from(self.size.width()) + ox) as usize,
+            visible,
+            covers_target,
         })
-    }
-
-    pub(crate) fn as_subpixmap(&mut self) -> SubPixmapMut<'_> {
-        SubPixmapMut {
-            size: self.size,
-            real_width: self.size.width() as usize,
-            data: &mut self.data,
-        }
     }
 
     pub(crate) fn subpixmap(&mut self, rect: IntRect) -> Option<SubPixmapMut<'_>> {
@@ -280,7 +381,14 @@ impl Mask {
 
             // TODO: ignore paths outside the pixmap
 
-            if let Some(tiler) = DrawTiler::new(self.width(), self.height()) {
+            // Rasterize against the pixmap (tiled the way drawing onto it is), so paths are
+            // chopped where they would be for a mask of the whole pixmap.
+            let canvas = match self.raster_size() {
+                Some(v) => v,
+                None => return, // the mask lies wholly above or left of the pixmap
+            };
+
+            if let Some(tiler) = DrawTiler::new(canvas.width(), canvas.height()) {
                 let mut path = path.clone(); // TODO: avoid cloning
 
                 for tile in tiler {
@@ -293,25 +401,10 @@ impl Mask {
                         }
                     };
 
-                    let clip_rect = tile.size().to_screen_int_rect(0, 0);
-                    let mut subpix = match self.subpixmap(tile.to_int_rect()) {
-                        Some(v) => v,
-                        None => continue, // technically unreachable
-                    };
-
-                    let mut blitter = match RasterPipelineBlitter::new_mask(&mut subpix) {
-                        Some(v) => v,
-                        None => continue, // nothing to do, all good
-                    };
-
                     // We're ignoring "errors" here, because `fill_path` will return `None`
                     // when rendering a tile that doesn't have a path on it.
                     // Which is not an error in this case.
-                    if anti_alias {
-                        scan::path_aa::fill_path(&path, fill_rule, &clip_rect, &mut blitter);
-                    } else {
-                        scan::path::fill_path(&path, fill_rule, &clip_rect, &mut blitter);
-                    }
+                    self.fill_target(&path, fill_rule, anti_alias, tile.to_int_rect());
 
                     let ts = Transform::from_translate(tile.x() as f32, tile.y() as f32);
                     path = match path.transform(ts) {
@@ -320,18 +413,7 @@ impl Mask {
                     };
                 }
             } else {
-                let clip_rect = self.size().to_screen_int_rect(0, 0);
-                let mut subpix = self.as_subpixmap();
-                let mut blitter = match RasterPipelineBlitter::new_mask(&mut subpix) {
-                    Some(v) => v,
-                    None => return, // nothing to do, all good
-                };
-
-                if anti_alias {
-                    scan::path_aa::fill_path(path, fill_rule, &clip_rect, &mut blitter);
-                } else {
-                    scan::path::fill_path(path, fill_rule, &clip_rect, &mut blitter);
-                }
+                self.fill_target(path, fill_rule, anti_alias, canvas.to_int_rect(0, 0));
             }
         } else {
             let path = match path.clone().transform(transform) {
@@ -346,9 +428,62 @@ impl Mask {
         }
     }
 
+    /// The size `fill_path` rasterizes against: see [`Mask::set_pixmap_size`].
+    fn raster_size(&self) -> Option<IntSize> {
+        if let Some(size) = self.pixmap_size {
+            return Some(size);
+        }
+        let (_, _, r, b) = self.bounds_i64();
+        IntSize::from_wh(u32::try_from(r).ok()?, u32::try_from(b).ok()?)
+    }
+
+    /// Rasterizes `path`, in the coordinates of `target` (a rectangle of the pixmap),
+    /// clipped to all of `target`, and writes the part inside the mask.
+    fn fill_target(&mut self, path: &Path, fill_rule: FillRule, anti_alias: bool, target: IntRect) {
+        let clip_rect = target.size().to_screen_int_rect(0, 0);
+        let visible = match self.visible_in(target) {
+            Some(v) => v,
+            None => return, // the mask has no pixel here
+        };
+        // `visible` in the mask's own coordinates.
+        let in_mask = match IntRect::from_xywh(
+            (i64::from(target.x()) + i64::from(visible.x()) - i64::from(self.origin_x)) as i32,
+            (i64::from(target.y()) + i64::from(visible.y()) - i64::from(self.origin_y)) as i32,
+            visible.width(),
+            visible.height(),
+        ) {
+            Some(v) => v,
+            None => return, // unreachable
+        };
+        let mut subpix = match self.subpixmap(in_mask) {
+            Some(v) => v,
+            None => return, // unreachable
+        };
+        let mut blitter = match RasterPipelineBlitter::new_mask(&mut subpix) {
+            Some(v) => v,
+            None => return, // nothing to do, all good
+        };
+
+        // `subpix` starts at `visible`'s top-left: trim to it and shift by it.
+        let mut clipped;
+        let blitter: &mut dyn Blitter = if visible == clip_rect {
+            &mut blitter
+        } else {
+            clipped = MaskClipBlitter::new(&mut blitter, visible, visible.x(), visible.y());
+            &mut clipped
+        };
+
+        if anti_alias {
+            scan::path_aa::fill_path(path, fill_rule, &clip_rect, blitter);
+        } else {
+            scan::path::fill_path(path, fill_rule, &clip_rect, blitter);
+        }
+    }
+
     /// Intersects the provided path with the current clipping path.
     ///
-    /// A temporary mask with the same size as the current one will be created.
+    /// A temporary mask with the same size, origin and pixmap size as the current one
+    /// will be created.
     pub fn intersect_path(
         &mut self,
         path: &Path,
@@ -356,7 +491,9 @@ impl Mask {
         anti_alias: bool,
         transform: Transform,
     ) {
-        let mut submask = Mask::new(self.width(), self.height()).unwrap();
+        let mut submask =
+            Mask::new_at(self.origin_x, self.origin_y, self.width(), self.height()).unwrap();
+        submask.pixmap_size = self.pixmap_size;
         submask.fill_path(path, fill_rule, anti_alias, transform);
 
         for (a, b) in self.data.iter_mut().zip(submask.data.iter()) {
@@ -383,15 +520,22 @@ impl core::fmt::Debug for Mask {
             .field("data", &"...")
             .field("width", &self.size.width())
             .field("height", &self.size.height())
+            .field("origin", &(self.origin_x, self.origin_y))
             .finish()
     }
 }
 
+/// A mask as seen from one drawing target (a pixmap or one tile of it).
 #[derive(Clone, Copy)]
 pub struct SubMaskRef<'a> {
     pub data: &'a [u8],
-    pub size: IntSize,
     pub real_width: u32,
+    /// See `MaskCtx::shift`.
+    pub shift: usize,
+    /// The part of the target the mask covers, in the target's coordinates.
+    pub visible: ScreenIntRect,
+    /// Whether `visible` is the whole target, so no span needs trimming.
+    pub covers_target: bool,
 }
 
 impl<'a> SubMaskRef<'a> {
@@ -399,6 +543,17 @@ impl<'a> SubMaskRef<'a> {
         crate::pipeline::MaskCtx {
             data: self.data,
             real_width: self.real_width,
+            shift: self.shift,
+            bounds: if self.covers_target {
+                None
+            } else {
+                Some(crate::pipeline::MaskBounds {
+                    left: self.visible.left() as usize,
+                    top: self.visible.top() as usize,
+                    right: self.visible.right() as usize,
+                    bottom: self.visible.bottom() as usize,
+                })
+            },
         }
     }
 }

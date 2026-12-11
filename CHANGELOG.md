@@ -5,6 +5,18 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ## [Unreleased]
+### Added
+- A `Mask` can be any size and has an origin, the pixmap coordinate of its pixel (0, 0):
+  `Mask::new_at`, `Mask::origin`, `Mask::set_origin`. Its coverage outside its own
+  rectangle is 0. Every drawing method and `apply_mask` accept such a mask, and draw
+  exactly the bytes a pixmap-sized mask with the same coverage would.
+- `Mask::set_pixmap_size` / `Mask::pixmap_size`: the size `fill_path` and `intersect_path`
+  rasterize against, so a mask with an origin gets exactly the coverage the same region
+  of a pixmap-sized mask would.
+
+### Changed
+- Drawing with a mask of a different size than the pixmap no longer logs a warning and
+  draws nothing.
 
 ## [0.12.0] - 2026-02-02
 ### Fixed

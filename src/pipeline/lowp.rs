@@ -191,25 +191,26 @@ pub fn start(
         dy: 0,
     };
 
-    for y in rect.y()..rect.bottom() {
-        let mut x = rect.x() as usize;
-        let end = rect.right() as usize;
+    let (rows, start_x, stop_x) = super::mask_cull(p.mask_ctx.bounds, rect, STAGE_WIDTH);
+    let end = rect.right() as usize;
+    for y in rows {
+        let mut x = start_x;
 
         p.functions = functions;
-        while x + STAGE_WIDTH <= end {
+        while x + STAGE_WIDTH <= end && x < stop_x {
             p.index = 0;
             p.dx = x;
-            p.dy = y as usize;
+            p.dy = y;
             p.tail = STAGE_WIDTH;
             p.next_stage();
             x += STAGE_WIDTH;
         }
 
-        if x != end {
+        if x != end && x < stop_x {
             p.index = 0;
             p.functions = functions_tail;
             p.dx = x;
-            p.dy = y as usize;
+            p.dy = y;
             p.tail = end - x;
             p.next_stage();
         }
@@ -346,11 +347,10 @@ pub fn store_u8_tail(p: &mut Pipeline) {
 
 // Similar to mask_u8, but only loads the mask values without actually masking the pipeline.
 fn load_mask_u8(p: &mut Pipeline) {
-    let offset = p.mask_ctx.offset(p.dx, p.dy);
-
+    let m: [u8; STAGE_WIDTH] = p.mask_ctx.load(p.dx, p.dy, p.tail);
     let mut c = u16x16::default();
-    for i in 0..p.tail {
-        c.0[i] = u16::from(p.mask_ctx.data[offset + i]);
+    for i in 0..STAGE_WIDTH {
+        c.0[i] = u16::from(m[i]);
     }
 
     p.r = u16x16::splat(0);
@@ -362,11 +362,10 @@ fn load_mask_u8(p: &mut Pipeline) {
 }
 
 fn mask_u8(p: &mut Pipeline) {
-    let offset = p.mask_ctx.offset(p.dx, p.dy);
-
+    let m: [u8; STAGE_WIDTH] = p.mask_ctx.load(p.dx, p.dy, p.tail);
     let mut c = u16x16::default();
-    for i in 0..p.tail {
-        c.0[i] = u16::from(p.mask_ctx.data[offset + i]);
+    for i in 0..STAGE_WIDTH {
+        c.0[i] = u16::from(m[i]);
     }
 
     if c == u16x16::default() {

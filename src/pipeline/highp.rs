@@ -174,25 +174,26 @@ pub fn start(
         dy: 0,
     };
 
-    for y in rect.y()..rect.bottom() {
-        let mut x = rect.x() as usize;
-        let end = rect.right() as usize;
+    let (rows, start_x, stop_x) = super::mask_cull(p.mask_ctx.bounds, rect, STAGE_WIDTH);
+    let end = rect.right() as usize;
+    for y in rows {
+        let mut x = start_x;
 
         p.functions = functions;
-        while x + STAGE_WIDTH <= end {
+        while x + STAGE_WIDTH <= end && x < stop_x {
             p.index = 0;
             p.dx = x;
-            p.dy = y as usize;
+            p.dy = y;
             p.tail = STAGE_WIDTH;
             p.next_stage();
             x += STAGE_WIDTH;
         }
 
-        if x != end {
+        if x != end && x < stop_x {
             p.index = 0;
             p.functions = functions_tail;
             p.dx = x;
-            p.dy = y as usize;
+            p.dy = y;
             p.tail = end - x;
             p.next_stage();
         }
@@ -335,10 +336,10 @@ fn load_mask_u8(_: &mut Pipeline) {
 }
 
 fn mask_u8(p: &mut Pipeline) {
-    let offset = p.mask_ctx.offset(p.dx, p.dy);
-    let mut c = [0.0; 8];
-    for i in 0..p.tail {
-        c[i] = p.mask_ctx.data[offset + i] as f32;
+    let m: [u8; STAGE_WIDTH] = p.mask_ctx.load(p.dx, p.dy, p.tail);
+    let mut c = [0.0; STAGE_WIDTH];
+    for i in 0..STAGE_WIDTH {
+        c[i] = m[i] as f32;
     }
     let c = f32x8::from(c) / f32x8::splat(255.0);
 
