@@ -33,15 +33,11 @@ impl<'a, 'b: 'a> RasterPipelineBlitter<'a, 'b> {
         mask: Option<SubMaskRef<'a>>,
         pixmap: &'a mut SubPixmapMut<'b>,
     ) -> Option<Self> {
-        // Make sure that `mask` has the same size as `pixmap`.
-        if let Some(mask) = mask {
-            if mask.size.width() != pixmap.size.width()
-                || mask.size.height() != pixmap.size.height()
-            {
-                log::warn!("Pixmap and Mask are expected to have the same size");
-                return None;
-            }
-        }
+        // `mask` may be smaller than `pixmap`, and spans are not trimmed to it: the pipeline
+        // skips the rows and chunks wholly outside it and reads coverage 0 for the lanes of a
+        // kept chunk outside it (`MaskCtx::bounds`, `mask_cull`), so only pixels inside the
+        // mask are read. A mask that misses the target entirely never gets here
+        // (`mask_clip::resolve_mask`).
 
         // Fast-reject.
         // This is basically SkInterpretXfermode().

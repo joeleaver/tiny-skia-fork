@@ -54,12 +54,15 @@ use crate::{Color, PremultipliedColor, PremultipliedColorU8, SpreadMode};
 use crate::{PixmapRef, Transform};
 
 pub use blitter::RasterPipelineBlitter;
+pub(crate) use mask_ctx::mask_cull;
+pub use mask_ctx::{MaskBounds, MaskCtx};
 
 use crate::geom::ScreenIntRect;
 use crate::pixmap::SubPixmapMut;
 use crate::wide::u32x8;
 
 mod blitter;
+mod mask_ctx;
 #[rustfmt::skip] mod highp;
 #[rustfmt::skip] mod lowp;
 
@@ -233,19 +236,6 @@ impl AAMaskCtx {
             (1, 1) => [self.pixels[1], 0],
             _ => [0, 0], // unreachable
         }
-    }
-}
-
-#[derive(Copy, Clone, Debug, Default)]
-pub struct MaskCtx<'a> {
-    pub data: &'a [u8],
-    pub real_width: u32,
-}
-
-impl MaskCtx<'_> {
-    #[inline(always)]
-    fn offset(&self, dx: usize, dy: usize) -> usize {
-        self.real_width as usize * dy + dx
     }
 }
 
