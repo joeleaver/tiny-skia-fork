@@ -386,3 +386,191 @@ fn origin_zero_is_unchanged() {
     b.fill_path(&clip, FillRule::Winding, true, Transform::identity());
     assert_eq!(a.data(), b.data());
 }
+
+// Pixmaps more than two tiles wide: each tile gets the path moved into it through every
+// tile before it, so a mask that skips those tiles must still replay their rounding.
+#[test]
+fn cropped_mask_like_full_mask_past_two_tiles() {
+    let (w, h) = (3 * 8191 + 700, 12u32);
+    let clip = clip_path(w as f32, h as f32);
+    for &aa in &[true, false] {
+        let mut full = Mask::new(w, h).unwrap();
+        full.fill_path(&clip, FillRule::EvenOdd, aa, Transform::identity());
+        for &crop in &[
+            (2 * 8191 - 3, 0, 40, 12),
+            (3 * 8191 + 1, 2, 699, 9),
+            (8191 * 3 / 2, -2, 8191 * 2, 20),
+            (w as i32 - 5, 0, 30, 12),
+        ] {
+            cropped(&full, &clip, crop, aa);
+        }
+    }
+}
+
+/// A rectangle around `(x, y)`, `r` from it on each side, in exact `f32`s.
+fn square_around(x: f32, y: f32, r: f32) -> Path {
+    PathBuilder::from_rect(Rect::from_ltrb(x - r, y - r, x + r, y + r).unwrap())
+}
+
+// With no pixmap size, a far mask is filled from the tiles it lies in, not from every
+// tile between the pixmap's origin and the mask's corner: (2^30 / 8191)^2 tiles here.
+#[test]
+fn far_origin_without_pixmap_size() {
+    let at = 1 << 30;
+    let mut m = Mask::new_at(at, at, 5, 4).unwrap();
+    m.fill_path(&square_around(at as f32, at as f32, 1048576.0), FillRule::Winding, false, Transform::identity());
+    assert!(m.data().iter().all(|&v| v == 255));
+}
+
+// A mask whose corner lies past `i32::MAX`, with no pixmap size, used to panic making a
+// tile past `i32::MAX`. Its pixels past `i32::MAX` cover no pixmap pixel, so stay 0.
+#[test]
+fn origin_past_i32_max_without_pixmap_size() {
+    let x = i32::MAX - 2;
+    let mut m = Mask::new_at(x, 0, 5, 3).unwrap();
+    m.fill_path(&square_around(2147483648.0, 0.0, 1048576.0), FillRule::Winding, false, Transform::identity());
+    for row in m.data().chunks(5) {
+        assert_eq!(row, [255, 255, 0, 0, 0]);
+    }
+}
+
+// ---- Random coverage drawn through both pipelines and the pattern path ----
+
+/// The crop of a full-size mask, as a mask of the crop's size and origin.
+fn small_from(full: &Mask, crop: (i32, i32, u32, u32)) -> Mask {
+    let (cx, cy, cw, ch) = crop;
+    let mut m = Mask::new_at(cx, cy, cw, ch).unwrap();
+    let fw = full.width() as i32;
+    let fh = full.height() as i32;
+    for my in 0..ch as i32 {
+        for mx in 0..cw as i32 {
+            let (px, py) = (cx + mx, cy + my);
+            if px >= 0 && py >= 0 && px < fw && py < fh {
+                m.data_mut()[(my * cw as i32 + mx) as usize] = full.data()[(py * fw + px) as usize];
+            }
+        }
+    }
+    m
+}
+
+type BoxedDraw = Box<dyn Fn(&mut Pixmap, Option<&Mask>)>;
+
+/// Draws whose blend modes write where the source is transparent (`Source`, `Clear`,
+/// `SourceIn`, `DestinationIn`), so a lane read as covered when it is not shows, through
+/// the lowp and the highp pipeline (`force_hq_pipeline`) and the pattern path.
+fn random_mask_draws() -> Vec<(&'static str, BoxedDraw)> {
+    let mut v: Vec<(&'static str, BoxedDraw)> = Vec::new();
+    let modes = [
+        BlendMode::Source,
+        BlendMode::Clear,
+        BlendMode::SourceIn,
+        BlendMode::DestinationIn,
+        BlendMode::SourceOver,
+        BlendMode::Xor,
+    ];
+    for &hq in &[false, true] {
+        for &bm in &modes {
+            for &aa in &[false, true] {
+                let paint = move || {
+                    let mut paint = paint_with(bm, aa);
+                    paint.force_hq_pipeline = hq;
+                    paint
+                };
+                v.push(("fill", Box::new(move |p: &mut Pixmap, m| {
+                    let (w, h) = (p.width() as f32, p.height() as f32);
+                    p.fill_path(&curvy(w, h), &paint(), FillRule::Winding, Transform::identity(), m);
+                })));
+                v.push(("rect", Box::new(move |p: &mut Pixmap, m| {
+                    let (w, h) = (p.width() as f32, p.height() as f32);
+                    let r = Rect::from_xywh(1.3, 0.7, w - 2.1, h - 1.6).unwrap();
+                    p.fill_rect(r, &paint(), Transform::identity(), m);
+                })));
+                v.push(("hairline", Box::new(move |p: &mut Pixmap, m| {
+                    let (w, h) = (p.width() as f32, p.height() as f32);
+                    let s = Stroke { width: 0.5, ..Stroke::default() };
+                    p.stroke_path(&curvy(w, h), &paint(), &s, Transform::identity(), m);
+                })));
+            }
+            v.push(("pixmap", Box::new(move |p: &mut Pixmap, m| {
+                let src = noise(37, 21, 5);
+                let paint = PixmapPaint {
+                    blend_mode: bm,
+                    quality: FilterQuality::Bilinear,
+                    ..PixmapPaint::default()
+                };
+                p.draw_pixmap(-3, 2, src.as_ref(), &paint, Transform::from_scale(1.7, 1.3), m);
+            })));
+        }
+    }
+    v
+}
+
+/// Random coverage (a quarter of it 0) cropped at `n` random places.
+fn check_random_masks(w: u32, h: u32, seed: u32, n: usize) {
+    let mut rng = Rng(seed);
+    let mut full = Mask::new(w, h).unwrap();
+    for v in full.data_mut() {
+        let r = rng.next();
+        *v = if r & 3 == 0 { 0 } else { (r >> 8) as u8 };
+    }
+    let draws = random_mask_draws();
+    for _ in 0..n {
+        let x = rng.range(-20, w as i32 + 5);
+        let y = rng.range(-5, h as i32 + 2);
+        let cw = rng.range(1, w as i32 + 30) as u32;
+        let ch = rng.range(1, h as i32 + 8) as u32;
+        let crop = (x, y, cw, ch);
+        let small = small_from(&full, crop);
+        let reference = zero_outside(&full, crop);
+        for (i, (name, draw)) in draws.iter().enumerate() {
+            let mut expected = noise(w, h, seed ^ 77);
+            draw(&mut expected, Some(&reference));
+            let mut actual = noise(w, h, seed ^ 77);
+            draw(&mut actual, Some(&small));
+            assert!(expected.data() == actual.data(), "{} #{} crop {:?} {}x{}", name, i, crop, w, h);
+        }
+    }
+}
+
+// The pipelines keep a full-size mask's chunk alignment (16 lanes lowp, 8 highp): widths
+// that are not multiples of either, and crops starting at any column, catch a skip or a
+// lane read on the wrong grid.
+#[test]
+fn random_masks_draw_like_full_mask() {
+    check_random_masks(70, 9, 0x1234_5679, 150);
+    check_random_masks(33, 5, 0x0bad_f00d, 150);
+}
+
+#[test]
+fn random_masks_draw_like_full_mask_tiled() {
+    check_random_masks(8215, 3, 0x7777_1111, 12);
+}
+
+// Masks at the ends of `i32`, with and without a pixmap size: nothing may panic.
+#[test]
+fn extreme_origins() {
+    let mut p = Pixmap::new(40, 30).unwrap();
+    let paint = paint_with(BlendMode::Source, true);
+    let clip = curvy(40.0, 30.0);
+    let masks = [
+        (i32::MIN, i32::MIN, 5u32, 5u32),
+        (i32::MAX, i32::MAX, 5, 5),
+        (i32::MAX - 2, 0, 5, 5),
+        (i32::MAX - 10, i32::MAX - 10, 5, 5),
+        (i32::MIN, 0, u32::MAX / 2, 1),
+        (-3, -3, 1, 1),
+    ];
+    for &(x, y, w, h) in &masks {
+        for &size in &[None, IntSize::from_wh(40, 30)] {
+            let mut m = Mask::new_at(x, y, w, h).unwrap();
+            m.set_pixmap_size(size);
+            m.fill_path(&clip, FillRule::Winding, true, Transform::identity());
+            m.intersect_path(&clip, FillRule::Winding, true, Transform::identity());
+            p.fill_path(&clip, &paint, FillRule::Winding, Transform::identity(), Some(&m));
+            p.stroke_path(&clip, &paint, &Stroke::default(), Transform::identity(), Some(&m));
+            let src = noise(5, 5, 3);
+            p.draw_pixmap(0, 0, src.as_ref(), &PixmapPaint::default(), Transform::identity(), Some(&m));
+            p.clone().apply_mask(&m);
+        }
+    }
+}

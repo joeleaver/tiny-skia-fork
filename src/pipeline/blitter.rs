@@ -33,8 +33,11 @@ impl<'a, 'b: 'a> RasterPipelineBlitter<'a, 'b> {
         mask: Option<SubMaskRef<'a>>,
         pixmap: &'a mut SubPixmapMut<'b>,
     ) -> Option<Self> {
-        // `mask` may be smaller than `pixmap`: callers trim every span to the part of the
-        // pixmap it covers (`mask_clip::with_mask_clip`), so only pixels inside it are read.
+        // `mask` may be smaller than `pixmap`, and spans are not trimmed to it: the pipeline
+        // skips the rows and chunks wholly outside it and reads coverage 0 for the lanes of a
+        // kept chunk outside it (`MaskCtx::bounds`, `mask_cull`), so only pixels inside the
+        // mask are read. A mask that misses the target entirely never gets here
+        // (`mask_clip::resolve_mask`).
 
         // Fast-reject.
         // This is basically SkInterpretXfermode().

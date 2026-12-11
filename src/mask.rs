@@ -52,6 +52,13 @@ pub enum MaskType {
 /// memory and the per-pixel mask work cover only its own rectangle.
 ///
 /// [`Mask::new`], [`Mask::from_pixmap`] and [`Mask::from_vec`] make masks at origin (0, 0).
+///
+/// # Equality
+///
+/// Two masks are equal when their data, size, [origin](Mask::origin) and
+/// [pixmap size](Mask::pixmap_size) all are. So masks holding the same coverage at different
+/// origins differ, and so do otherwise identical masks of which only one has a pixmap size,
+/// though they draw alike.
 #[derive(Clone, PartialEq)]
 pub struct Mask {
     data: Vec<u8>,
@@ -110,6 +117,9 @@ impl Mask {
     ///
     /// Without it, the size used is the mask's own bottom-right corner,
     /// `(origin.x + width, origin.y + height)`, which is the mask's own size at origin (0, 0).
+    /// Either size is cut at `i32::MAX` on each axis, past which no pixmap pixel lies. Only
+    /// the tiles of it that the mask lies in are rasterized, so a far mask costs no more
+    /// than a near one.
     pub fn set_pixmap_size(&mut self, size: Option<IntSize>) {
         self.pixmap_size = size;
     }
@@ -388,30 +398,19 @@ impl Mask {
                 None => return, // the mask lies wholly above or left of the pixmap
             };
 
-            if let Some(tiler) = DrawTiler::new(canvas.width(), canvas.height()) {
-                let mut path = path.clone(); // TODO: avoid cloning
-
-                for tile in tiler {
-                    let ts = Transform::from_translate(-(tile.x() as f32), -(tile.y() as f32));
-                    path = match path.transform(ts) {
-                        Some(v) => v,
-                        None => {
-                            log::warn!("path transformation failed");
-                            return;
-                        }
-                    };
-
-                    // We're ignoring "errors" here, because `fill_path` will return `None`
-                    // when rendering a tile that doesn't have a path on it.
-                    // Which is not an error in this case.
-                    self.fill_target(&path, fill_rule, anti_alias, tile.to_int_rect());
-
-                    let ts = Transform::from_translate(tile.x() as f32, tile.y() as f32);
-                    path = match path.transform(ts) {
-                        Some(v) => v,
-                        None => return, // technically unreachable
-                    };
-                }
+            if DrawTiler::required(canvas.width(), canvas.height()) {
+                // Only the tiles the mask has pixels in write anything.
+                let area = match self.visible_in(canvas.to_int_rect(0, 0)) {
+                    Some(v) => v,
+                    None => return, // the mask lies wholly outside the canvas
+                };
+                crate::draw_tiler::for_each_tile_in(
+                    path,
+                    canvas.width(),
+                    canvas.height(),
+                    area,
+                    |path, tile| self.fill_target(path, fill_rule, anti_alias, tile.to_int_rect()),
+                );
             } else {
                 self.fill_target(path, fill_rule, anti_alias, canvas.to_int_rect(0, 0));
             }
@@ -429,12 +428,22 @@ impl Mask {
     }
 
     /// The size `fill_path` rasterizes against: see [`Mask::set_pixmap_size`].
+    ///
+    /// Clamped to `i32::MAX` on each axis, the furthest any pixmap pixel can lie: mask pixels
+    /// past it cover no pixmap pixel, and tiles must have `i32` coordinates.
     fn raster_size(&self) -> Option<IntSize> {
-        if let Some(size) = self.pixmap_size {
-            return Some(size);
-        }
-        let (_, _, r, b) = self.bounds_i64();
-        IntSize::from_wh(u32::try_from(r).ok()?, u32::try_from(b).ok()?)
+        const MAX: i64 = i32::MAX as i64;
+        let (r, b) = match self.pixmap_size {
+            Some(size) => (i64::from(size.width()), i64::from(size.height())),
+            None => {
+                let (_, _, r, b) = self.bounds_i64();
+                (r, b)
+            }
+        };
+        IntSize::from_wh(
+            u32::try_from(r.min(MAX)).ok()?,
+            u32::try_from(b.min(MAX)).ok()?,
+        )
     }
 
     /// Rasterizes `path`, in the coordinates of `target` (a rectangle of the pixmap),
