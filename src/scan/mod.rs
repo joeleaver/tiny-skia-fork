@@ -25,12 +25,12 @@ use crate::geom::{IntRectExt, ScreenIntRect};
 /// clip" only if it was, and a path that crosses an edge still reaches one pixel past it, where
 /// the rows and spans are clamped to the clip as before.
 pub(crate) fn bounds_near_clip(bounds: &Rect, clip: &ScreenIntRect) -> Option<Rect> {
-    // Each side of a clip is an integer at most `i32::MAX`, so a side and a pixel past it are
-    // exact enough in `f32` for any clip a pixmap or mask can have.
-    let left = clip.x() as f32 - 1.0;
-    let top = clip.y() as f32 - 1.0;
-    let right = clip.right() as f32 + 1.0;
-    let bottom = clip.bottom() as f32 + 1.0;
+    // A pixel past each side, rounded outward: exact for every clip the tiler makes (at most
+    // 8191 on a side), and never inside the clip for any other.
+    let left = f32_at_most(f64::from(clip.x()) - 1.0);
+    let top = f32_at_most(f64::from(clip.y()) - 1.0);
+    let right = f32_at_least(f64::from(clip.right()) + 1.0);
+    let bottom = f32_at_least(f64::from(clip.bottom()) + 1.0);
 
     Rect::from_ltrb(
         bounds.left().max(left),
@@ -38,6 +38,28 @@ pub(crate) fn bounds_near_clip(bounds: &Rect, clip: &ScreenIntRect) -> Option<Re
         bounds.right().min(right),
         bounds.bottom().min(bottom),
     )
+}
+
+/// The nearest `f32` at most `v`, for `v` in `-1.0..=2^32`.
+fn f32_at_most(v: f64) -> f32 {
+    let f = v as f32;
+    if f64::from(f) > v {
+        // Only a `v` past `2^24` rounds, so `f` is positive and its next value down is one
+        // step of its bits down.
+        f32::from_bits(f.to_bits() - 1)
+    } else {
+        f
+    }
+}
+
+/// The nearest `f32` at least `v`, for `v` in `1.0..=2^32`.
+fn f32_at_least(v: f64) -> f32 {
+    let f = v as f32;
+    if f64::from(f) < v {
+        f32::from_bits(f.to_bits() + 1)
+    } else {
+        f
+    }
 }
 
 pub fn fill_rect(rect: &Rect, clip: &ScreenIntRect, blitter: &mut dyn Blitter) {
@@ -67,4 +89,40 @@ fn fill_int_rect(rect: &IntRect, clip: &ScreenIntRect, blitter: &mut dyn Blitter
 
 pub fn fill_rect_aa(rect: &Rect, clip: &ScreenIntRect, blitter: &mut dyn Blitter) {
     hairline_aa::fill_rect(rect, clip, blitter);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounds_near_clip_stay_outside_any_clip() {
+        // A clip past `2^24` has sides `f32` cannot hold, and a pixel past one must still be
+        // outside it, or a path cut to it would count as inside the clip.
+        for &(x, w) in &[
+            (0, 20),
+            (0, 8191),
+            (16_777_215, 3),
+            (16_777_217, 1),
+            (2_000_000_001, 7),
+            (2_000_000_101, 7),
+        ] {
+            let clip = ScreenIntRect::from_xywh(x, x, w, w).unwrap();
+            let far = Rect::from_ltrb(-1e30, -1e30, 1e30, 1e30).unwrap();
+            let cut = bounds_near_clip(&far, &clip).unwrap();
+            assert!(
+                f64::from(cut.left()) <= f64::from(clip.x()) - 1.0,
+                "{x} {w}"
+            );
+            assert!(f64::from(cut.top()) <= f64::from(clip.y()) - 1.0, "{x} {w}");
+            assert!(
+                f64::from(cut.right()) >= f64::from(clip.right()) + 1.0,
+                "{x} {w}"
+            );
+            assert!(
+                f64::from(cut.bottom()) >= f64::from(clip.bottom()) + 1.0,
+                "{x} {w}"
+            );
+        }
+    }
 }
