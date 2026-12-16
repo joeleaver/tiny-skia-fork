@@ -53,19 +53,48 @@ pub enum MaskType {
 ///
 /// [`Mask::new`], [`Mask::from_pixmap`] and [`Mask::from_vec`] make masks at origin (0, 0).
 ///
+/// # Full masks
+///
+/// [`Mask::new_full_at`] makes a mask whose coverage is 255 everywhere in its rectangle and
+/// which holds no bytes: a whole-pixel rectangular clip costs no memory and no per-pixel
+/// mask work to make. Drawing through it gives exactly the bytes drawing through a mask of
+/// the same rectangle filled with 255 does. It stays full until something writes to it:
+/// [`Mask::data_mut`], [`Mask::take`], [`Mask::fill_path`], [`Mask::intersect_path`],
+/// [`Mask::invert`] and [`Mask::clear`] give it its bytes first. Until then
+/// [`Mask::data`] is empty; [`Mask::is_full`] says which a mask is.
+///
 /// # Equality
 ///
-/// Two masks are equal when their data, size, [origin](Mask::origin) and
-/// [pixmap size](Mask::pixmap_size) all are. So masks holding the same coverage at different
+/// Two masks are equal when their coverage, size, [origin](Mask::origin) and
+/// [pixmap size](Mask::pixmap_size) all are. A full mask equals a mask of the same
+/// rectangle whose bytes are all 255. Masks holding the same coverage at different
 /// origins differ, and so do otherwise identical masks of which only one has a pixmap size,
 /// though they draw alike.
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 pub struct Mask {
+    /// Empty while `full`.
     data: Vec<u8>,
     size: IntSize,
     origin_x: i32,
     origin_y: i32,
     pixmap_size: Option<IntSize>,
+    /// Coverage 255 everywhere in the rectangle, with no bytes held.
+    full: bool,
+}
+
+impl PartialEq for Mask {
+    fn eq(&self, other: &Self) -> bool {
+        let coverage = match (self.full, other.full) {
+            (true, true) => true,
+            (true, false) => other.data.iter().all(|&c| c == 255),
+            (false, true) => self.data.iter().all(|&c| c == 255),
+            (false, false) => self.data == other.data,
+        };
+        coverage
+            && self.size == other.size
+            && self.origin() == other.origin()
+            && self.pixmap_size == other.pixmap_size
+    }
 }
 
 impl Mask {
@@ -89,7 +118,37 @@ impl Mask {
             origin_x: x,
             origin_y: y,
             pixmap_size: None,
+            full: false,
         })
+    }
+
+    /// Creates a [full](Mask#full-masks) mask of the given size whose pixel (0, 0) covers
+    /// pixmap pixel (x, y): coverage 255 everywhere in its rectangle (0 outside it, as for
+    /// any mask), holding no bytes.
+    pub fn new_full_at(x: i32, y: i32, width: u32, height: u32) -> Option<Self> {
+        let size = IntSize::from_wh(width, height)?;
+        Some(Mask {
+            data: Vec::new(),
+            size,
+            origin_x: x,
+            origin_y: y,
+            pixmap_size: None,
+            full: true,
+        })
+    }
+
+    /// Whether this is a [full](Mask#full-masks) mask that holds no bytes yet.
+    #[inline]
+    pub fn is_full(&self) -> bool {
+        self.full
+    }
+
+    /// Gives a full mask its bytes, all 255. Nothing for any other mask.
+    fn materialize(&mut self) {
+        if self.full {
+            self.data = vec![255; self.size.width() as usize * self.size.height() as usize];
+            self.full = false;
+        }
     }
 
     /// Returns the pixmap coordinate of the mask's pixel (0, 0).
@@ -171,6 +230,7 @@ impl Mask {
             origin_x: 0,
             origin_y: 0,
             pixmap_size: None,
+            full: false,
         };
 
         // TODO: optimize
@@ -219,6 +279,7 @@ impl Mask {
             origin_x: 0,
             origin_y: 0,
             pixmap_size: None,
+            full: false,
         })
     }
 
@@ -241,17 +302,25 @@ impl Mask {
     }
 
     /// Returns the internal data.
+    ///
+    /// Empty for a [full](Mask#full-masks) mask, which holds no bytes.
     pub fn data(&self) -> &[u8] {
         self.data.as_slice()
     }
 
     /// Returns the mutable internal data.
+    ///
+    /// A [full](Mask#full-masks) mask is given its bytes (all 255) first.
     pub fn data_mut(&mut self) -> &mut [u8] {
+        self.materialize();
         self.data.as_mut_slice()
     }
 
     /// Consumes the mask and returns its owned internal data.
-    pub fn take(self) -> Vec<u8> {
+    ///
+    /// A [full](Mask#full-masks) mask is given its bytes (all 255) first.
+    pub fn take(mut self) -> Vec<u8> {
+        self.materialize();
         self.data
     }
 
@@ -268,6 +337,7 @@ impl Mask {
             && visible.height() == target.height();
         Some(SubMaskRef {
             data: &self.data,
+            full: self.full,
             real_width: self.size.width(),
             // Wrapping: only offsets inside the mask are ever formed from it.
             shift: (oy * i64::from(self.size.width()) + ox) as usize,
@@ -277,6 +347,7 @@ impl Mask {
     }
 
     pub(crate) fn subpixmap(&mut self, rect: IntRect) -> Option<SubPixmapMut<'_>> {
+        self.materialize();
         let rect = self.size.to_int_rect(0, 0).intersect(&rect)?;
         let row_bytes = self.width() as usize;
         let offset = rect.top() as usize * row_bytes + rect.left() as usize;
@@ -342,7 +413,12 @@ impl Mask {
             encoder.set_color(png::ColorType::Grayscale);
             encoder.set_depth(png::BitDepth::Eight);
             let mut writer = encoder.write_header()?;
-            writer.write_image_data(&self.data)?;
+            if self.full {
+                let n = self.size.width() as usize * self.size.height() as usize;
+                writer.write_image_data(&vec![255; n])?;
+            } else {
+                writer.write_image_data(&self.data)?;
+            }
         }
 
         Ok(data)
@@ -374,6 +450,7 @@ impl Mask {
         anti_alias: bool,
         transform: Transform,
     ) {
+        self.materialize();
         if transform.is_identity() {
             // This is sort of similar to SkDraw::drawPath
 
@@ -505,6 +582,12 @@ impl Mask {
         submask.pixmap_size = self.pixmap_size;
         submask.fill_path(path, fill_rule, anti_alias, transform);
 
+        if self.full {
+            // 255 times the path's coverage is the path's coverage.
+            self.data = submask.data;
+            self.full = false;
+            return;
+        }
         for (a, b) in self.data.iter_mut().zip(submask.data.iter()) {
             *a = crate::color::premultiply_u8(*a, *b);
         }
@@ -512,13 +595,23 @@ impl Mask {
 
     /// Inverts the mask.
     pub fn invert(&mut self) {
+        if self.full {
+            self.data = vec![0; self.size.width() as usize * self.size.height() as usize];
+            self.full = false;
+            return;
+        }
         self.data.iter_mut().for_each(|a| *a = 255 - *a);
     }
 
     /// Clears the mask.
     ///
-    /// Zero-fills the internal data buffer.
+    /// Zero-fills the internal data buffer (a [full](Mask#full-masks) mask is given one).
     pub fn clear(&mut self) {
+        if self.full {
+            self.data = vec![0; self.size.width() as usize * self.size.height() as usize];
+            self.full = false;
+            return;
+        }
         self.data.fill(0);
     }
 }
@@ -530,6 +623,7 @@ impl core::fmt::Debug for Mask {
             .field("width", &self.size.width())
             .field("height", &self.size.height())
             .field("origin", &(self.origin_x, self.origin_y))
+            .field("full", &self.full)
             .finish()
     }
 }
@@ -537,7 +631,10 @@ impl core::fmt::Debug for Mask {
 /// A mask as seen from one drawing target (a pixmap or one tile of it).
 #[derive(Clone, Copy)]
 pub struct SubMaskRef<'a> {
+    /// Empty when `full`.
     pub data: &'a [u8],
+    /// Coverage 255 everywhere in the mask's rectangle, with no bytes (a full mask).
+    pub full: bool,
     pub real_width: u32,
     /// See `MaskCtx::shift`.
     pub shift: usize,
@@ -551,6 +648,7 @@ impl<'a> SubMaskRef<'a> {
     pub(crate) fn mask_ctx(&self) -> crate::pipeline::MaskCtx<'a> {
         crate::pipeline::MaskCtx {
             data: self.data,
+            full: self.full,
             real_width: self.real_width,
             shift: self.shift,
             bounds: if self.covers_target {

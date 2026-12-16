@@ -12,7 +12,10 @@ use crate::geom::ScreenIntRect;
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct MaskCtx<'a> {
+    /// Empty when `full`.
     pub data: &'a [u8],
+    /// Coverage 255 everywhere in the mask (a full `Mask`): nothing is read from `data`.
+    pub full: bool,
     pub real_width: u32,
     /// `oy * real_width + ox`, wrapping, where `(ox, oy)` is where the mask's pixel (0, 0)
     /// lies in the coordinates the pipeline runs in. It may be "negative" (wrapped): only
@@ -55,7 +58,10 @@ impl MaskCtx<'_> {
                 (lo, hi.max(lo))
             }
         };
-        if hi - lo == N {
+        if self.full {
+            // A full mask: 255 on every lane inside it, as a mask of 255 bytes reads.
+            c[lo..hi].fill(255);
+        } else if hi - lo == N {
             // `lo` is 0 and `tail` is `N`: the whole chunk.
             c.copy_from_slice(&self.data[offset..offset + N]);
         } else if lo < hi {

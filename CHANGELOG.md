@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - `Mask::set_pixmap_size` / `Mask::pixmap_size`: the size `fill_path` and `intersect_path`
   rasterize against, so a mask with an origin gets exactly the coverage the same region
   of a pixmap-sized mask would.
+- Full masks: `Mask::new_full_at` makes a mask of coverage 255 over its rectangle that
+  holds no bytes, so a whole-pixel rectangular clip costs no memory. It draws exactly what
+  a mask of 255 bytes does, and is given its bytes by the first write (`data_mut`, `take`,
+  `fill_path`, `intersect_path`, `invert`, `clear`); `Mask::is_full` says which it is.
+  Mask equality is now by coverage, so a full mask equals one of 255 bytes.
 
 ### Changed
 - Drawing with a mask of a different size than the pixmap no longer logs a warning and

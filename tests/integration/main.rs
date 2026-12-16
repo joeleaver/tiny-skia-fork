@@ -1,5 +1,6 @@
 #[rustfmt::skip] mod mask;
 #[rustfmt::skip] mod mask_origin;
+#[rustfmt::skip] mod mask_full;
 #[rustfmt::skip] mod dash;
 #[rustfmt::skip] mod fill;
 #[rustfmt::skip] mod gamma;
