@@ -4,10 +4,10 @@
 use tiny_skia::*;
 
 /// xorshift32: deterministic, no dependency.
-struct Rng(u32);
+pub(crate) struct Rng(pub(crate) u32);
 
 impl Rng {
-    fn next(&mut self) -> u32 {
+    pub(crate) fn next(&mut self) -> u32 {
         let mut x = self.0;
         x ^= x << 13;
         x ^= x >> 17;
@@ -16,13 +16,13 @@ impl Rng {
         x
     }
 
-    fn range(&mut self, lo: i32, hi: i32) -> i32 {
+    pub(crate) fn range(&mut self, lo: i32, hi: i32) -> i32 {
         lo + (self.next() % (hi - lo) as u32) as i32
     }
 }
 
 /// A clip shape with curves and fractional edges.
-fn clip_path(w: f32, h: f32) -> Path {
+pub(crate) fn clip_path(w: f32, h: f32) -> Path {
     let mut pb = PathBuilder::new();
     pb.move_to(w * 0.13 + 0.3, h * 0.21);
     pb.cubic_to(w * 0.6, -h * 0.2, w * 1.2, h * 0.4, w * 0.83, h * 0.77);
@@ -33,7 +33,7 @@ fn clip_path(w: f32, h: f32) -> Path {
     pb.finish().unwrap()
 }
 
-fn noise(w: u32, h: u32, seed: u32) -> Pixmap {
+pub(crate) fn noise(w: u32, h: u32, seed: u32) -> Pixmap {
     let mut rng = Rng(seed);
     let mut p = Pixmap::new(w, h).unwrap();
     for px in p.pixels_mut() {
@@ -83,7 +83,7 @@ fn cropped(full: &Mask, clip: &Path, crop: (i32, i32, u32, u32), aa: bool) -> Ma
     m
 }
 
-type Draw = fn(&mut Pixmap, Option<&Mask>);
+pub(crate) type Draw = fn(&mut Pixmap, Option<&Mask>);
 
 fn paint_with(blend_mode: BlendMode, anti_alias: bool) -> Paint<'static> {
     let mut paint = Paint::default();
@@ -102,7 +102,7 @@ fn curvy(w: f32, h: f32) -> Path {
     pb.finish().unwrap()
 }
 
-fn draws() -> Vec<(&'static str, Draw)> {
+pub(crate) fn draws() -> Vec<(&'static str, Draw)> {
     vec![
         ("fill aa source-over", |p, m| {
             let (w, h) = (p.width() as f32, p.height() as f32);
@@ -254,7 +254,7 @@ fn draws() -> Vec<(&'static str, Draw)> {
     ]
 }
 
-fn crops(w: i32, h: i32, rng: &mut Rng) -> Vec<(i32, i32, u32, u32)> {
+pub(crate) fn crops(w: i32, h: i32, rng: &mut Rng) -> Vec<(i32, i32, u32, u32)> {
     let mut v = vec![
         (0, 0, w as u32, h as u32),
         (0, 0, 13, h as u32),
@@ -453,12 +453,12 @@ fn small_from(full: &Mask, crop: (i32, i32, u32, u32)) -> Mask {
     m
 }
 
-type BoxedDraw = Box<dyn Fn(&mut Pixmap, Option<&Mask>)>;
+pub(crate) type BoxedDraw = Box<dyn Fn(&mut Pixmap, Option<&Mask>)>;
 
 /// Draws whose blend modes write where the source is transparent (`Source`, `Clear`,
 /// `SourceIn`, `DestinationIn`), so a lane read as covered when it is not shows, through
 /// the lowp and the highp pipeline (`force_hq_pipeline`) and the pattern path.
-fn random_mask_draws() -> Vec<(&'static str, BoxedDraw)> {
+pub(crate) fn random_mask_draws() -> Vec<(&'static str, BoxedDraw)> {
     let mut v: Vec<(&'static str, BoxedDraw)> = Vec::new();
     let modes = [
         BlendMode::Source,
