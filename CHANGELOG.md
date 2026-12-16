@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   `fill_path`, `intersect_path`, `invert`, `clear`); `Mask::is_full` says which it is.
   Mask equality is now by coverage, so a full mask equals one of 255 bytes.
 
+### Fixed
+- Filling a path or rect with a side past about `±2^31` (and under the quarter of `f32::MAX`
+  that is refused) drew nothing without anti-aliasing, and with it wrapped its first row past
+  its last, tripping a debug assertion in `scan/path.rs`. Bounds are now cut to the clip,
+  one pixel out, before they are rounded to integers, so such a fill covers exactly the
+  pixels it would with those sides just past the canvas.
+
 ### Changed
 - Drawing with a mask of a different size than the pixmap no longer logs a warning and
   draws nothing.
