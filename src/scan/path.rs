@@ -25,7 +25,12 @@ pub fn fill_path(
     clip: &ScreenIntRect,
     blitter: &mut dyn Blitter,
 ) {
-    let ir = match conservative_round_to_int(&path.bounds()) {
+    // Bounds far outside the clip would saturate in the integer bounds (`bounds_near_clip`).
+    let bounds = match super::bounds_near_clip(&path.bounds(), clip) {
+        Some(v) => v,
+        None => return, // the path lies wholly outside the clip
+    };
+    let ir = match conservative_round_to_int(&bounds) {
         Some(v) => v,
         None => return,
     };

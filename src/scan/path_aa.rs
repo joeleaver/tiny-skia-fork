@@ -30,13 +30,20 @@ pub fn fill_path(
     clip: &ScreenIntRect,
     blitter: &mut dyn Blitter,
 ) {
+    // Bounds far outside the clip would saturate, and their rows overflow when shifted up for
+    // supersampling (`bounds_near_clip`).
+    let bounds = match super::bounds_near_clip(&path.bounds(), clip) {
+        Some(v) => v,
+        None => return, // the path lies wholly outside the clip
+    };
+
     // Unlike `path.bounds.to_rect()?.round_out()`,
     // this method rounds out first and then converts into a Rect.
     let ir = Rect::from_ltrb(
-        path.bounds().left().floor(),
-        path.bounds().top().floor(),
-        path.bounds().right().ceil(),
-        path.bounds().bottom().ceil(),
+        bounds.left().floor(),
+        bounds.top().floor(),
+        bounds.right().ceil(),
+        bounds.bottom().ceil(),
     )
     .and_then(|r| r.round_out());
     let ir = match ir {
